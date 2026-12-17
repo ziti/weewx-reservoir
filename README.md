@@ -150,6 +150,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full history. Recent releases:
 
 | Version | Notes |
 |---|---|
+| 1.2.0 | Migrate to the USGS Water Data API v1 (legacy API retires 2027-02-22); per-field freshness, explicit series selection, retry backoff |
 | 1.1.0 | Response caching, stale-reading detection, configurable timeouts, and improved USGS parsing |
 | 1.0.3 | HTTP and parsing performance improvements |
 | 1.0.2 | Unit tests and documentation |
