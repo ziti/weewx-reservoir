@@ -32,7 +32,7 @@ from weewx.engine import StdService
 
 log = logging.getLogger(__name__)
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 BASE_URL = "https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items"
 
