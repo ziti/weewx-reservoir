@@ -25,6 +25,10 @@ reservoir_config = """
         max_reading_age = 3600
         # HTTP request timeout, seconds
         timeout = 10
+        # Optional: pin a field to one USGS time_series_id, only needed if the
+        # site publishes more than one matching series (the log will say so)
+        # level_series_id =
+        # precipitation_series_id =
 """
 
 reservoir_dict = configobj.ConfigObj(StringIO(reservoir_config))

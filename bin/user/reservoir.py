@@ -1,22 +1,28 @@
 """weewx-reservoir: add USGS lake/reservoir data to WeeWX archive records.
 
-On each archive interval the service returns the latest reading from the USGS
-Water Services instantaneous-values API for a configured monitoring site and
-merges these observations into the record:
+On each archive interval the service returns the latest values from the USGS
+Water Data API (OGC API v1, ``latest-continuous`` collection) for a configured
+monitoring location and merges these observations into the record:
 
     lakeSurfaceLevel  (group_altitude)  - USGS parameter 62614, surface elevation
-    lakePrecipitation (group_rain)      - USGS parameter 00045, gauge precipitation
+                                          above NGVD 1929, feet
+    lakePrecipitation (group_rain)      - USGS parameter 00045, gauge
+                                          precipitation, inches
 
 The USGS feed is only fetched every ``min_fetch_interval`` seconds (the gauge
-itself updates every 15-60 minutes); in between, the last reading is reused. A
-reading whose own timestamp is older than ``max_reading_age`` is treated as a
-frozen feed and skipped rather than pinned into the archive.
+itself updates every 15-60 minutes); in between, the last reading is reused.
+Each field carries its own observation time, and a field older than
+``max_reading_age`` is treated as a frozen series and skipped rather than
+pinned into the archive. Failed fetches are retried with exponential backoff,
+honouring ``Retry-After`` on HTTP 429/503.
 """
 
 import logging
+import math
 import time
 from collections import namedtuple
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import requests
 import weewx
@@ -28,97 +34,129 @@ log = logging.getLogger(__name__)
 
 VERSION = "1.1.0"
 
-BASE_URL = "https://waterservices.usgs.gov/nwis/iv/"
+BASE_URL = "https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items"
 
-# USGS parameter code -> WeeWX observation name
-WANTED_PARAMS = {
-    "62614": "lakeSurfaceLevel",
-    "00045": "lakePrecipitation",
+# How each WeeWX field is matched to a USGS series. A series is used only if
+# its parameter code, unit and statistic all match, so a site's other series
+# (or a change of units upstream) can never leak into the wrong field.
+SeriesSpec = namedtuple("SeriesSpec", ["field", "unit", "statistics"])
+
+WANTED_SERIES = {
+    # Lake or reservoir water surface elevation above NGVD 1929, feet;
+    # instantaneous (statistic 00011).
+    "62614": SeriesSpec("lakeSurfaceLevel", "ft", ("00011",)),
+    # Precipitation, total, inches. USGS publishes the continuous series
+    # without a statistic code; accept 00011 too.
+    "00045": SeriesSpec("lakePrecipitation", "in", (None, "00011")),
 }
 
-# USGS RDB reports the reading time in the site's local zone as an abbreviation.
-# Python can't reliably parse tz abbreviations, so map the US ones we may see.
-# An unknown abbreviation just disables the staleness check for that reading.
-_TZ_OFFSETS = {
-    "UTC": 0, "GMT": 0,
-    "EST": -5, "EDT": -4,
-    "CST": -6, "CDT": -5,
-    "MST": -7, "MDT": -6,
-    "PST": -8, "PDT": -7,
-    "AKST": -9, "AKDT": -8,
-    "HST": -10, "HDT": -9,
-}
+# Backoff after a failed fetch: RETRY_BASE, doubling per consecutive failure,
+# capped at RETRY_MAX. A server Retry-After is honoured up to RETRY_AFTER_MAX.
+RETRY_BASE = 300
+RETRY_MAX = 3600
+RETRY_AFTER_MAX = 6 * 3600
 
 # Register the custom observation types' unit groups. This must happen at import.
 weewx.units.obs_group_dict["lakeSurfaceLevel"] = "group_altitude"
 weewx.units.obs_group_dict["lakePrecipitation"] = "group_rain"
 
-# values:   {obs_name: float}
-# observed: epoch seconds of the reading, or None if it could not be determined
-UsgsReading = namedtuple("UsgsReading", ["values", "observed"])
+# value:     float
+# observed:  epoch seconds of this value's own observation time
+# series_id: the USGS time_series_id it came from
+Observation = namedtuple("Observation", ["value", "observed", "series_id"])
 
 
-def _parse_observed(headers, data_parts):
-    """Return the reading's time as epoch seconds, or None if unavailable."""
+def _parse_time(raw):
+    """Parse an ISO 8601 timestamp with an explicit offset to epoch seconds."""
+    if not isinstance(raw, str):
+        return None
     try:
-        dt_idx = headers.index("datetime")
-        tz_idx = headers.index("tz_cd")
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
     except ValueError:
         return None
-    if dt_idx >= len(data_parts) or tz_idx >= len(data_parts):
+    if dt.tzinfo is None:
         return None
+    return dt.timestamp()
 
-    offset = _TZ_OFFSETS.get(data_parts[tz_idx].strip().upper())
-    if offset is None:
+
+def _parse_value(raw):
+    """Return ``raw`` as a finite float, or None. Zero is a valid value."""
+    if raw is None or isinstance(raw, bool):
         return None
-
-    raw = data_parts[dt_idx].strip()
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
-        try:
-            naive = datetime.strptime(raw, fmt)
-        except ValueError:
-            continue
-        return naive.replace(tzinfo=timezone(timedelta(hours=offset))).timestamp()
-    return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
 
-def parse_usgs_rdb(text):
-    """Parse a USGS RDB response into a :class:`UsgsReading`.
+def parse_latest_continuous(payload, series_ids=None):
+    """Parse a ``latest-continuous`` GeoJSON response.
 
-    Columns are located by their parameter-code suffix (``<ts_id>_<code>``), so
-    the result is correct regardless of column order or which site is queried.
-    The newest data row is used. Raises ``ValueError`` if the response has no
-    data row.
+    Returns ``{field: Observation}`` for each field whose series is found and
+    whose latest value and time are valid. ``series_ids`` optionally pins a
+    field to one USGS ``time_series_id``. If more than one series matches a
+    field and none is pinned, that field is skipped rather than guessed.
+
+    Raises ``ValueError`` if the payload is not a FeatureCollection.
     """
-    lines = [ln.strip() for ln in text.splitlines()
-             if ln.strip() and not ln.startswith("#")]
-    # RDB layout: [0] header, [1] format spec ("5s 15s 20d ..."), [2:] data rows
-    # ordered oldest -> newest.
-    if len(lines) < 3:
-        raise ValueError("USGS response does not contain a data row")
+    if not isinstance(payload, dict) or not isinstance(payload.get("features"), list):
+        raise ValueError("USGS response is not a GeoJSON FeatureCollection")
+    series_ids = series_ids or {}
 
-    headers = lines[0].split("\t")
-    data_parts = lines[-1].split("\t")
-
-    param_col = {}
-    for i, header in enumerate(headers):
-        if "_" not in header or header.endswith("_cd"):
+    candidates = {spec.field: [] for spec in WANTED_SERIES.values()}
+    for feature in payload["features"]:
+        props = feature.get("properties") if isinstance(feature, dict) else None
+        if not isinstance(props, dict):
             continue
-        param_col[header.rsplit("_", 1)[-1]] = i
-
-    values = {}
-    for code, field in WANTED_PARAMS.items():
-        idx = param_col.get(code)
-        if idx is None or idx >= len(data_parts):
+        spec = WANTED_SERIES.get(props.get("parameter_code"))
+        if spec is None or props.get("statistic_id") not in spec.statistics:
             continue
-        raw = data_parts[idx].strip()
-        try:
-            values[field] = float(raw)
-        except (ValueError, TypeError):
-            # USGS sentinels: Ice, Eqp, Ssn, Bkw, Dis, Rat, Dry, ***, ...
-            log.debug("Non-numeric %s (USGS %s): %r", field, code, raw)
+        pinned = series_ids.get(spec.field)
+        if pinned and props.get("time_series_id") != pinned:
+            continue
+        unit = str(props.get("unit_of_measure") or "").strip().lower()
+        if unit != spec.unit:
+            log.warning("USGS series %s for %s reports unit %r, expected %r; ignoring",
+                        props.get("time_series_id"), spec.field, unit, spec.unit)
+            continue
+        candidates[spec.field].append(props)
 
-    return UsgsReading(values=values, observed=_parse_observed(headers, data_parts))
+    result = {}
+    for field, matches in candidates.items():
+        if not matches:
+            continue
+        if len(matches) > 1:
+            log.error("USGS returned %d series for %s (%s); set its series id in "
+                      "[Reservoir] to choose one. Skipping.", len(matches), field,
+                      ", ".join(str(p.get("time_series_id")) for p in matches))
+            continue
+        props = matches[0]
+        value = _parse_value(props.get("value"))
+        observed = _parse_time(props.get("time"))
+        if value is None or observed is None:
+            log.debug("Invalid %s from USGS: value=%r time=%r qualifier=%r", field,
+                      props.get("value"), props.get("time"), props.get("qualifier"))
+            continue
+        result[field] = Observation(value, observed, props.get("time_series_id"))
+    return result
+
+
+def _retry_after(response):
+    """Return the Retry-After delay in seconds, or None."""
+    raw = (response.headers or {}).get("Retry-After")
+    if not raw:
+        return None
+    raw = raw.strip()
+    if raw.isdigit():
+        return int(raw)
+    try:
+        when = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0, int(when.timestamp() - time.time()))
 
 
 class Reservoir(StdService):
@@ -126,7 +164,9 @@ class Reservoir(StdService):
     def __init__(self, engine, config_dict):
         super().__init__(engine, config_dict)
         self.http = None
-        self._cache = None  # (fetched_epoch, UsgsReading)
+        self._cache = None       # {field: Observation} from the last good fetch
+        self._next_fetch = 0.0   # epoch seconds before which no fetch is attempted
+        self._failures = 0       # consecutive failed fetches
 
         cfg = config_dict.get("Reservoir", {})
         log.info("weewx-reservoir version %s", VERSION)
@@ -139,6 +179,9 @@ class Reservoir(StdService):
         self.site_id = cfg.get("site")
         if not self.site_id:
             raise ValueError("Reservoir: 'site' is required in [Reservoir]")
+        self.site_id = str(self.site_id).strip()
+        # The v1 API wants an agency-prefixed id; bare site numbers are USGS.
+        location = self.site_id if "-" in self.site_id else "USGS-" + self.site_id
 
         unit_name = cfg.get("unit_system", "US").strip().upper()
         if unit_name not in weewx.units.unit_constants:
@@ -149,7 +192,20 @@ class Reservoir(StdService):
         self.min_fetch_interval = to_int(cfg.get("min_fetch_interval", 900))
         self.max_reading_age = to_int(cfg.get("max_reading_age", 3600))
 
-        self.params = {"sites": self.site_id, "siteStatus": "all", "format": "rdb"}
+        # Optional pins for sites that publish more than one matching series.
+        self.series_ids = {}
+        for key, field in (("level_series_id", "lakeSurfaceLevel"),
+                           ("precipitation_series_id", "lakePrecipitation")):
+            if cfg.get(key):
+                self.series_ids[field] = str(cfg[key]).strip()
+
+        self.params = {
+            "f": "json",
+            "monitoring_location_id": location,
+            "parameter_code": ",".join(WANTED_SERIES),
+            "skipGeometry": "true",
+            "limit": 100,
+        }
         self.http = requests.Session()
 
         self.bind(weewx.NEW_ARCHIVE_RECORD, self.new_archive_record)
@@ -158,43 +214,68 @@ class Reservoir(StdService):
         if self.http is not None:
             self.http.close()
 
+    def _fetch_failed(self, now, retry_after=None):
+        """Schedule the next attempt with backoff and return the cached reading."""
+        self._failures += 1
+        delay = min(RETRY_BASE * 2 ** (self._failures - 1), RETRY_MAX)
+        if retry_after is not None:
+            delay = max(delay, min(retry_after, RETRY_AFTER_MAX))
+        self._next_fetch = now + delay
+        log.info("Next USGS attempt for site %s in %d s", self.site_id, delay)
+        return self._cache
+
     def _get_reading(self):
-        """Return the current :class:`UsgsReading`, fetching only if the cached
-        one is older than ``min_fetch_interval``. On error, fall back to the
-        last good reading (its age is checked separately)."""
+        """Return the current ``{field: Observation}`` reading.
+
+        Fetches only when ``min_fetch_interval`` (or, after a failure, the
+        backoff delay) has passed. On failure the last good reading is
+        returned; each value's age is checked by the caller."""
         now = time.time()
-        if self._cache is not None and now - self._cache[0] < self.min_fetch_interval:
-            return self._cache[1]
+        if now < self._next_fetch:
+            return self._cache
 
         try:
             response = self.http.get(BASE_URL, params=self.params, timeout=self.timeout)
-            response.raise_for_status()
         except requests.RequestException as e:
             log.error("USGS fetch failed for site %s: %s", self.site_id, e)
-            return self._cache[1] if self._cache else None
+            return self._fetch_failed(now)
+
+        if response.status_code != 200:
+            log.error("USGS fetch failed for site %s: HTTP %s", self.site_id,
+                      response.status_code)
+            retry_after = (_retry_after(response)
+                           if response.status_code in (429, 503) else None)
+            return self._fetch_failed(now, retry_after)
 
         try:
-            reading = parse_usgs_rdb(response.text)
-        except ValueError as e:
+            reading = parse_latest_continuous(response.json(), self.series_ids)
+        except ValueError as e:  # includes JSON decode errors
             log.error("Could not parse USGS response for site %s: %s", self.site_id, e)
-            return self._cache[1] if self._cache else None
+            return self._fetch_failed(now)
 
-        self._cache = (now, reading)
+        self._cache = reading
+        self._failures = 0
+        self._next_fetch = now + self.min_fetch_interval
         return reading
 
     def new_archive_record(self, event):
         try:
             reading = self._get_reading()
-            if reading is None or not reading.values:
+            if not reading:
                 return
 
-            if (reading.observed is not None
-                    and time.time() - reading.observed > self.max_reading_age):
-                log.warning("USGS reading for site %s is stale (%.0f min old); skipping",
-                            self.site_id, (time.time() - reading.observed) / 60)
+            now = time.time()
+            data = {}
+            for field, obs in reading.items():
+                age = now - obs.observed
+                if age > self.max_reading_age:
+                    log.warning("USGS %s for site %s is stale (%.0f min old); skipping",
+                                field, self.site_id, age / 60)
+                    continue
+                data[field] = obs.value
+            if not data:
                 return
 
-            data = dict(reading.values)
             data["usUnits"] = self.unit_system
             if self.unit_system != event.record["usUnits"]:
                 data = weewx.units.to_std_system(data, event.record["usUnits"])

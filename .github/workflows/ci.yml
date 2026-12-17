@@ -24,11 +24,17 @@ jobs:
         run: python -m compileall -q bin install.py
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.11", "3.13"]
+        python-version: ["3.11", "3.13"]
+        os: [ubuntu-latest]
+        include:
+          # setup-python has no 3.9 build for ubuntu-latest (26.04); keep the
+          # py39 floor covered on the last runner image that has one.
+          - python-version: "3.9"
+            os: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -60,12 +66,14 @@ jobs:
           assert isinstance(r.VERSION, str) and r.VERSION
           assert weewx.units.obs_group_dict["lakeSurfaceLevel"] == "group_altitude"
           assert weewx.units.obs_group_dict["lakePrecipitation"] == "group_rain"
-          reading = r.parse_usgs_rdb(
-              "# c\n"
-              "agency_cd\tsite_no\tdatetime\ttz_cd\t140080_62614\t140080_62614_cd\n"
-              "5s\t15s\t20d\t6s\t14n\t10s\n"
-              "USGS\t08063010\t2024-01-15 10:30\tCST\t423.45\tA\n"
-          )
-          assert reading.values["lakeSurfaceLevel"] == 423.45
+          reading = r.parse_latest_continuous({
+              "type": "FeatureCollection",
+              "features": [{"type": "Feature", "properties": {
+                  "time_series_id": "148dd7743f974a9ab919f6e240452ce1",
+                  "parameter_code": "62614", "statistic_id": "00011",
+                  "time": "2026-12-17T20:15:00+00:00", "value": "314.56",
+                  "unit_of_measure": "ft"}}],
+          })
+          assert reading["lakeSurfaceLevel"].value == 314.56
           print("OK: weewx", weewx.__version__, "reservoir", r.VERSION)
           PY
