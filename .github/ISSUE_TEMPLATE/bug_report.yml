@@ -18,8 +18,8 @@ body:
           required: true
         - label: >
             I fetched the feed directly
-            (`waterservices.usgs.gov/nwis/iv/?sites=<site>&siteStatus=all&format=rdb`)
-            and it returns a recent row for the parameter I expect.
+            (`api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items?monitoring_location_id=USGS-<site>&parameter_code=62614,00045`)
+            and it returns a recent value for the parameter I expect.
           required: true
         - label: I ran an archive cycle with `debug = 1` and read the WeeWX log.
           required: true
@@ -75,6 +75,6 @@ body:
     attributes:
       label: Raw USGS response (optional)
       description: >
-        The first few lines of the RDB response for your site, if the problem
+        The JSON response for your site from the URL above, if the problem
         looks like a parsing issue.
       render: text

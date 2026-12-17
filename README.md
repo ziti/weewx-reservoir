@@ -8,7 +8,7 @@
 [![Release](https://img.shields.io/github/v/release/ziti/weewx-reservoir?sort=semver)](https://github.com/ziti/weewx-reservoir/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-A [WeeWX](https://weewx.com) extension that augments weather archive records with lake level and precipitation data from the [USGS Water Services Instantaneous Values API](https://waterservices.usgs.gov/).
+A [WeeWX](https://weewx.com) extension that augments weather archive records with lake level and precipitation data from the [USGS Water Data API](https://api.waterdata.usgs.gov/) (OGC API v1, `latest-continuous` collection).
 
 On each archive interval the extension supplies the latest reading from a configured USGS monitoring site and adds it to the WeeWX record, making it available to skins, reports, and the database like any other observation. The USGS feed is only fetched every `min_fetch_interval` seconds (the gauge itself updates every 15–60 minutes); in between, the last reading is reused.
 
@@ -27,8 +27,10 @@ The extension currently supports reservoir surface elevation and precipitation o
 
 | Field | WeeWX unit group | USGS parameter | Description |
 |---|---|---|---|
-| `lakeSurfaceLevel` | `group_altitude` | `62614` | Lake/reservoir water surface elevation |
-| `lakePrecipitation` | `group_rain` | `00045` | Precipitation recorded at the USGS gauge |
+| `lakeSurfaceLevel` | `group_altitude` | `62614` (instantaneous, `ft`) | Lake/reservoir water surface elevation above NGVD 1929 |
+| `lakePrecipitation` | `group_rain` | `00045` (`in`) | Precipitation recorded at the USGS gauge |
+
+A USGS series is used only if its parameter code, statistic and unit all match the table, and each field is checked for freshness against its own observation time.
 
 > **Note on `lakePrecipitation`:** USGS parameter `00045` is labelled "Precipitation, total" and its meaning varies by site — it may be an interval total or a running daily total that resets at midnight. `group_rain` in WeeWX expects a per-interval amount. Check what your site actually reports before relying on aggregates like `$day.lakePrecipitation.sum`.
 
@@ -83,13 +85,23 @@ After installation, edit `weewx.conf` and locate the `[Reservoir]` section:
 
     # HTTP request timeout, seconds
     timeout = 10
+
+    # Optional: pin a field to one USGS time_series_id. Only needed if your
+    # site publishes more than one matching series (the log will say so).
+    # level_series_id =
+    # precipitation_series_id =
 ```
+
+After a failed fetch (timeout, HTTP error such as 429, or an unparseable response) the extension backs off before retrying: 5 minutes, doubling per consecutive failure up to an hour, or longer if USGS sends `Retry-After`. In the meantime it keeps using cached values only while each is younger than `max_reading_age`.
 
 ### Finding Your USGS Site ID
 
 1. Go to https://waterdata.usgs.gov/nwis/rt
 2. Select your state and the parameter types you want (e.g. "Lake/Res. Elevation" and "Precipitation").
-3. The site ID is the numeric code shown in the URL or results table (e.g. `08063010`).
+3. The site ID is the numeric code shown in the URL or results table (e.g. `08063010`). A bare number is treated as a USGS site; an agency-prefixed ID such as `USGS-08063010` is also accepted.
+4. To see what your site publishes, open
+   `https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items?monitoring_location_id=USGS-<site>&parameter_code=62614,00045`
+   (replace `<site>`).
 
 > Your selected USGS site must publish parameter 62614 for reservoir elevation and/or 00045 for precipitation. Sites that do not publish a supported parameter simply will not populate that observation.
 
@@ -121,9 +133,9 @@ python3 -m unittest discover -s tests
 
 | Class | Covers |
 |---|---|
-| `TestParseUsgsRdb` | RDB parsing: values by parameter-code column, newest data row, reading timestamp, float casting, non-numeric sentinels (`Ice`, `Eqp`), missing columns, malformed responses |
-| `TestReservoirInit` | Config reading (incl. the `enabled` alias and overridable intervals), missing site, invalid unit system, enable/disable |
-| `TestReservoirNewArchiveRecord` | Fetch path: request targets the configured site with a timeout, record update, HTTP/network errors, response caching, cache fallback on error, stale-reading skip |
+| `TestParseLatestContinuous` | v1 GeoJSON parsing: series selection by parameter code, statistic and unit; multiple series and pinning; per-field observation times; valid zero rain; invalid values and times; missing series; malformed responses |
+| `TestReservoirInit` | Config reading (incl. the `enabled` alias, overridable intervals and series pins), site ID prefixing, missing site, invalid unit system, enable/disable |
+| `TestReservoirNewArchiveRecord` | Fetch path: v1 request for the configured site with a timeout, record update and unit conversion, per-field freshness, timeouts, HTTP errors incl. 429, non-JSON responses, caching, fresh-only cache fallback, retry backoff and `Retry-After` |
 
 ## Uninstall
 

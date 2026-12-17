@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Fetch readings from the USGS Water Data API v1 `latest-continuous`
+  collection instead of the legacy Water Services IV endpoint, which USGS is
+  slowing from 2027-01-11 and retiring on 2027-02-22. Fields, parameter codes
+  (62614 NGVD 1929 feet, 00045 inches), unit handling and `[Reservoir]`
+  settings are unchanged; a bare `site` number is sent as `USGS-<site>`.
+- Each field is taken only from a series whose parameter code, statistic and
+  unit match, and its freshness is checked against its own observation time.
+  If several series match a field, it is skipped and logged rather than
+  guessed.
+- After a failed fetch (timeout, HTTP error including 429, non-JSON or
+  malformed response) retries back off from 5 minutes to 1 hour, honouring
+  `Retry-After`. Cached values are reused only while still within
+  `max_reading_age`.
+
+### Added
+- Optional `level_series_id` and `precipitation_series_id` settings to pin a
+  field to one USGS `time_series_id` at sites with more than one matching
+  series.
+
+### Removed
+- `parse_usgs_rdb()` and the RDB parser, replaced by
+  `parse_latest_continuous()`.
+
 ## [1.1.0] - 2026-08-31
 
 ### Added

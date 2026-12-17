@@ -13,7 +13,7 @@ Please do the basic troubleshooting first:
 
 1. Confirm you are on **WeeWX 5.x** and the latest release of this extension.
 2. Check the reading directly at
-   `https://waterservices.usgs.gov/nwis/iv/?sites=<your-site>&siteStatus=all&format=rdb`
+   `https://api.waterdata.usgs.gov/ogcapi/v1/collections/latest-continuous/items?monitoring_location_id=USGS-<site>&parameter_code=62614,00045`
    to rule out the site, the parameter codes, or a frozen feed.
 3. Run an archive cycle with `debug = 1` set in `weewx.conf` and read the
    WeeWX log for the `weewx-reservoir` lines.
@@ -22,7 +22,7 @@ Please do the basic troubleshooting first:
 When you open a bug report, the issue form will ask for your WeeWX version,
 extension version, OS, your USGS site ID, your `[Reservoir]` config, and the
 relevant log lines. Please fill it in — issues without this information usually
-can't be acted on. USGS site IDs and the Water Services API are public, so
+can't be acted on. USGS site IDs and the Water Data API are public, so
 there is nothing to redact here.
 
 ---
@@ -68,19 +68,19 @@ Additionally:
 - **Keep runtime dependencies minimal.** Standard library, WeeWX, and
   `requests` only. If you think you need another third-party package, open an
   issue to discuss first.
-- Keep functions small and prefer pure helpers (like `parse_usgs_rdb`) that
+- Keep functions small and prefer pure helpers (like `parse_latest_continuous`) that
   are easy to test.
 - Add or update docstrings for anything non-obvious.
 
 ### Secure coding
 
-- The USGS Water Services API needs no credentials; don't add auth, and don't
+- The USGS Water Data API needs no credentials; don't add auth, and don't
   put anything secret in `[Reservoir]`.
 - Build requests with `params=` — never interpolate values into a URL or a
   shell.
-- Treat the RDB response as untrusted input: locate columns by their
-  parameter-code suffix, cast defensively, and skip non-numeric sentinels
-  (`Ice`, `Eqp`, …) rather than raising.
+- Treat the API response as untrusted input: select series by parameter
+  code, statistic and unit, cast defensively, and skip missing or non-numeric
+  values rather than raising.
 
 ---
 

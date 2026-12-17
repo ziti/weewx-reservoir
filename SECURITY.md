@@ -34,12 +34,12 @@ reporter unless you prefer otherwise.
 ## Scope notes
 
 - This extension makes unauthenticated HTTP GET requests to the public USGS
-  Water Services API using `requests`, with query parameters built from
+  Water Data API using `requests`, with query parameters built from
   `[Reservoir]` in `weewx.conf`. It sends no credentials and writes nothing
   back to USGS.
-- The RDB response is treated as untrusted input: columns are located by
-  parameter-code suffix, values are cast defensively, and non-numeric
-  sentinels are skipped. A malformed or hostile response should at worst leave
+- The API response is treated as untrusted input: series are selected by
+  parameter code, statistic and unit, values are cast defensively, and
+  missing or non-numeric values are skipped. A malformed or hostile response should at worst leave
   the archive record unchanged — report it if you can make it do more.
 - Anyone who can edit `weewx.conf` can already run code as the WeeWX user, so
   config-driven request construction is by design, not a vulnerability.
